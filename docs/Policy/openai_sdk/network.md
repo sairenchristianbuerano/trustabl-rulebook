@@ -2,99 +2,41 @@
 
 **Policy ID:** `OAI-policy`  
 **File:** `openai_sdk/network.yaml`  
-**Rules:** OAI-011  
-**Severities:** high  
+**Rules:** OAI-014  
+**Severities:** medium  
 **Fix types:** code  
-**References:** LLM10
+**References:** LLM06:2025, LLM02:2025
 
 ---
 
 ## What this policy covers
 
-This policy targets outbound HTTP calls made from inside an OpenAI Agents SDK `@function_tool` body. Two predicates anchor it: `call_without_kwarg` for `requests.*` / `httpx.*` (OAI-005), and `call_without_kwarg` for `urllib.request.urlopen` / `urlopen` (OAI-011). Both fire when the corresponding callee is invoked from a discovered `@function_tool` without `timeout=` passed as a keyword argument. The SDK never injects a timeout itself, so a missing timeout is observable in source.
+OAI-014 fires when an OpenAI Agents SDK `@function_tool` issues an HTTP request whose URL is not a string literal — the URL is built at call time from a parameter, attribute, or other dynamic value (f-string interpolation, `+` concatenation, `.format()`, etc.). The check is AST-level and ignores the request method.
 
----
+## Why dynamic-URL outbound calls are a distinct hazard for agent tools
 
-## Why network hygiene is a distinct concern in agent tools
+Inside a non-agent web service, "URL built from a parameter" is a known SSRF pattern but the parameter is usually a query string the developer can reason about. Inside an agent tool the "parameter" is whatever the model decided to put there based on system prompt, prior tool output, retrieved documents, and the user's last message. The threat model collapses: any of those upstream surfaces becomes a way to control the request target. The OpenAI Agents SDK does not gate egress on the tool's behalf — once the function runs, it talks to whatever host the URL resolves to.
 
-In an agentic system the model drives the call sequence. A single hung outbound request does not just freeze one HTTP fetch — it freezes the run loop. While the tool blocks on a stalled TCP connection, the conversation cannot advance, no other tool can run, the user sees no response, and the wall-clock budget for the whole turn is consumed by one slow endpoint. Conventional applications have a parent request that the caller can cancel; an agent turn typically does not.
+Two consequences follow. First, SSRF: the request can be steered to internal addresses the worker can reach (cloud metadata services, internal admin endpoints, neighbouring containers) that an external caller could not. Second, exfiltration: the request body, headers, and any bearer tokens the client attaches travel to the chosen host, so a prompt-injected URL is also a data-exfil channel for whatever the tool would have sent to the legitimate backend.
 
-The default for Python's stdlib `urlopen` is `socket._GLOBAL_DEFAULT_TIMEOUT`, which resolves to `None` unless someone has called `socket.setdefaulttimeout()` at process start. Almost nobody does, so the practical default is "wait until the OS gives up," which on Linux is the system `tcp_syn_retries` timeout — multiple minutes. `requests` and `httpx` behave the same way: no timeout unless asked.
+## Real-world consequence
 
-Worse, agents retry. When the tool finally errors out, the model frequently calls it again. Two stuck retries multiply the blocking, and in the worst case a third hung call exhausts the worker pool entirely. This is why the SDK's documented guidance is to wrap network calls with explicit timeouts and to surface timeout errors structurally (`failure_error_function`) so the model can branch instead of looping.
+The biochirp microservices wire a model-controlled `connection_id` directly into the outbound URL of each backend lookup tool:
 
----
+- https://github.com/abhi1238/biochirp/blob/main/ttd_service/app/ctd_tool.py#L32
+- https://github.com/abhi1238/biochirp/blob/main/ttd_service/app/hcdt_tool.py#L33
+- https://github.com/abhi1238/biochirp/blob/main/ttd_service/app/ttd_tool.py#L31
 
-## Rule-by-rule defense
+Each tool computes `url = f"{API_URL}?connection_id={connection_id}"` and `POST`s the user's interpreted query to it. A prompt-injection that convinces the orchestrating agent to pass `connection_id="x HTTP/1.1\\r\\nHost: attacker..."` or simply a different absolute URL changes which host receives the JSON payload (which carries the parsed user query and is a useful exfil target). Because the surrounding `except Exception` swallows the failure and returns a benign-looking empty `DatabaseTable`, the agent never sees that anything went wrong.
 
-### OAI-005 — Network call has no timeout (Severity: high, Confidence: 0.85, Fix type: code)
+## How the rule decides
 
-**What we detect:**
-A `@function_tool`-decorated function whose body invokes `requests.get / post / put / delete / patch / head` or `httpx.get / post / put / delete / patch` without a `timeout=` keyword argument on that call.
+The rule uses the `has_dynamic_url_call` predicate, which reports true when the engine sees an HTTP-style call (requests/httpx/urllib/aiohttp) whose first positional argument is anything other than a string literal — an f-string, a `Name`, a `BinOp`, or a `.format()` call. The predicate fires once per qualifying call site inside the `@function_tool` body.
 
-**Why it is flaggable:**
-`requests` and `httpx` both default to no timeout. Without one, a stalled socket pins the tool — and therefore the agent's run loop — until the kernel times the connection out.
+## Suggested fix
 
-**Real-world consequence:**
-A `web_fetch`-style tool that calls `requests.get(url)` on a model-supplied URL will hang the entire agent turn when the URL points at a slow or non-responsive host. The user sees no output; the model cannot recover; retries compound the blockage.
+Pin the host. Build the URL from a hard-coded base and treat the model-supplied value as a path or query segment that must pass an allow-list check before it is appended. For an opaque identifier (`connection_id`, `account_id`), enforce a regex (e.g. `^[A-Za-z0-9_-]{1,64}$`) on the value before interpolation. If the tool genuinely needs to reach a chosen host (a webhook tester, say), keep an explicit allow-list of permitted hosts and reject anything else with a structured error so the model can recover via `failure_error_function` (see OAI-004).
 
-**Why severity is high and not medium:**
-The failure mode is denial of the agent loop itself, not a slow response. There is no partial mitigation: without an explicit `timeout=`, the kernel default applies, and the kernel default is "minutes." Medium is reserved for issues that degrade output quality; this one freezes the worker.
+## False positives to expect
 
-**Fix type — code:**
-Requires editing the tool source to pass `timeout=`. No guardrail, hook, or sandbox parameter can inject a timeout into an already-running call.
-
-**Confidence 0.85:**
-The gap is a false-positive case where a custom `requests.Session` with `request()` defaults already enforces a timeout via an adapter — the predicate sees a bare `requests.get` and fires. False negatives include calls via `httpx.Client(...).get(...)` where the client carries the timeout. Both are uncommon enough to keep the rule above 0.8.
-
-### OAI-011 — urllib network call has no timeout (Severity: high, Confidence: 0.85, Fix type: code)
-
-**What we detect:**
-A `@function_tool`-decorated function whose body invokes `urllib.request.urlopen` (or the bare `urlopen` import) without a `timeout=` keyword argument on that call.
-
-**Why it is flaggable:**
-`urlopen`'s timeout parameter defaults to `socket._GLOBAL_DEFAULT_TIMEOUT`, which is `None` unless `socket.setdefaulttimeout` was called process-wide. In practice that means no timeout, and the call blocks until the OS-level TCP timeout — typically several minutes. OAI-005 explicitly does not cover `urllib`; this rule closes that hole.
-
-**Real-world consequence:**
-- `fetch_url_metadata(url)` at https://github.com/jawwad-ali/Sunday-Afternoon-Q4/blob/main/class14/tools.py#L54 calls `urllib.request.urlopen(request, timeout=10)` — safe because it sets the timeout, but if that kwarg were removed the tool would hang.
-- `web_search` and `web_fetch` at https://github.com/taco-devs/termo-agent/blob/main/termo_agent/adapters/platform_adapter.py#L404 and https://github.com/taco-devs/termo-agent/blob/main/termo_agent/adapters/platform_adapter.py#L438 demonstrate the safe pattern. A sibling tool that forgets the kwarg would silently freeze the agent.
-
-**Why severity is high and not medium:**
-Same blast radius as OAI-005 — a hung `urlopen` blocks the agent loop indefinitely. The stdlib's `urlopen` is more commonly used in tools written by people unfamiliar with `requests`, so the rule earns its place even though `urllib` is less prevalent than `requests` in modern code.
-
-**Fix type — code:**
-The fix is a source-level `timeout=N` kwarg on the call. No hook or sandbox parameter intercepts stdlib socket waits.
-
-**Confidence 0.85:**
-False positives: code that wraps `urlopen` behind a helper that injects a timeout (`def safe_urlopen(req): return urlopen(req, timeout=10)` — then a caller writing `safe_urlopen(req)` is safe but undetected). False negatives: positional call `urlopen(req, None, 10)` passes timeout positionally, which the `call_without_kwarg` predicate does not see — but the convention overwhelmingly favors the kwarg form.
-
----
-
-## What this policy does not cover
-
-- Network calls made via libraries outside the listed callees: `aiohttp`, `urllib3` directly, `socket.create_connection`, `pycurl`, gRPC stubs, custom transports.
-- Network calls where a `timeout=` is set to an unreasonable value (e.g. `timeout=3600`). The rule treats any timeout kwarg as a pass.
-- Network calls made transitively — the tool calls a helper that performs the request without a timeout. The predicate inspects the tool body directly and does not follow calls into other modules.
-- Retries without backoff. A tool that times out cleanly but retries in a tight loop is still a denial-of-budget hazard; that is OAI-009 / idempotency territory, not this policy.
-
----
-
-## Recommendations beyond the fix
-
-```python
-from agents import function_tool
-import urllib.request
-
-@function_tool(failure_error_function=lambda exc, ctx: {"error": str(exc), "retryable": False})
-def web_fetch(url: str) -> str:
-    """Fetch a URL and return its text content."""
-    req = urllib.request.Request(url, headers={"User-Agent": "AgentBot/1.0"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        body = resp.read(500_000).decode("utf-8", errors="replace")
-    return body or "[empty response]"
-```
-
-1. Pair every outbound HTTP call with `failure_error_function` so the model receives a structured timeout payload it can branch on (OAI-004).
-2. Cap response size with `resp.read(N)` so a slow-drip server cannot exhaust memory even when the connection itself is timely.
-3. Validate the URL scheme is `http(s)` and the host is on an allow-list before calling `urlopen` — prevents SSRF into the agent's internal network.
-4. Run the agent under a process-wide `socket.setdefaulttimeout(30)` as defense-in-depth, but do not rely on it: tool-level `timeout=` is the contract.
+The predicate cannot tell a model-controlled f-string from a developer-controlled one assembled from environment variables. A tool that does `url = f"{os.environ['API_BASE']}/v1/lookup"` will trip the rule even though no model input flows in. Triage by checking whether any value reaching the URL originates from a tool parameter or another tool's return; if not, suppress with confidence.
