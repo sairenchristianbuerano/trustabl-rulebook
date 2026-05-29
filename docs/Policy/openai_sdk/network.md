@@ -40,3 +40,93 @@ Pin the host. Build the URL from a hard-coded base and treat the model-supplied 
 ## False positives to expect
 
 The predicate cannot tell a model-controlled f-string from a developer-controlled one assembled from environment variables. A tool that does `url = f"{os.environ['API_BASE']}/v1/lookup"` will trip the rule even though no model input flows in. Triage by checking whether any value reaching the URL originates from a tool parameter or another tool's return; if not, suppress with confidence.
+
+# Policy Rationale: OpenAI Agents SDK Network Hygiene (TypeScript addendum)
+
+This rationale appends the TypeScript dimension to the existing
+`openai_sdk_network` policy. Python rules OAI-005 / OAI-011 / OAI-014 cover
+`requests`, `httpx`, `urllib`, and dynamic URL construction in Python tool
+bodies. OAI-016 carries the timeout discipline over to `fetch()` calls inside
+TypeScript `tool({...})` definitions.
+
+---
+
+## What this policy covers
+
+TypeScript tool bodies that call the platform `fetch()` function with no
+`AbortSignal` (or `AbortController`) anywhere in the body.
+
+---
+
+## Why fetch timeouts are not optional inside an agent
+
+`fetch` in browsers, Node ≥18, Bun, Deno, and Cloudflare Workers has **no
+default request timeout**. A request to a host that opens the TCP connection
+and then never replies will sit inside the `await` indefinitely. Cloudflare
+Workers will eventually kill the request via CPU/wall-time limits, but only
+after the agent has burnt its budget; in Node the await persists until the
+process is killed or the OS-level socket times out (typically minutes).
+
+Agents amplify this:
+- The model treats a hung tool the same as a slow tool, so it cannot route
+  around the failure.
+- The orchestrator's wall-clock budget for the entire conversation drains
+  silently.
+- Concurrent users of the same worker queue behind the stuck request.
+
+---
+
+## Rule-by-rule defense
+
+### OAI-016 — TypeScript tool fetch call has no AbortSignal timeout (Severity: High, Confidence: 0.6)
+
+**What we detect:**
+A tool body containing the literal substring `fetch(` AND no occurrence of
+`AbortSignal`, `AbortController`, `signal:`, or `AbortSignal.timeout`.
+
+**Why it is flaggable:**
+The Cloudflare Workers example at
+https://github.com/secondsky/claude-skills/blob/main/plugins/openai-agents/skills/openai-agents/templates/cloudflare-workers/worker-text-agent.ts#L21
+defines `search_docs` returning a mocked string today but is shaped as the
+template for production code that would `fetch` a docs API. The realtime
+React example at
+https://github.com/secondsky/claude-skills/blob/main/plugins/openai-agents/skills/openai-agents/templates/realtime-agents/realtime-session-browser.tsx#L24
+issues a real `fetch('/api/weather?city=${city}')` with no `signal:` and no
+timeout, in a voice-agent loop where a hung tool means a hung voice session.
+The Claude SDK MCP template at
+https://github.com/secondsky/claude-skills/blob/main/plugins/claude-agent-sdk/skills/claude-agent-sdk/templates/custom-mcp-server.ts#L19
+fetches `https://api.weather.com/...` with no cancellation path.
+
+**Real-world consequence:**
+- A weather API blackhole stalls every concurrent voice session on a
+  Cloudflare Worker until the per-request CPU limit fires.
+- A misrouted internal address inside a Worker's egress sits in `fetch`
+  long enough that the conversation budget runs out before the model can
+  recover.
+
+**Confidence 0.6 — provisional:**
+Substring matching means a tool that imports an `httpClientWithTimeout(...)`
+wrapper module will still fire. The rule is provisional until the engine's
+TypeScript parser ships; once it does, false positives are concentrated on
+custom wrappers, which the fix tolerates well (the suggested remediation —
+"thread an AbortSignal" — applies regardless of the layer).
+
+---
+
+## Mapping to OWASP LLM Top 10:2025
+
+- **LLM10: Unbounded Consumption** — a hung tool consumes the agent's wall
+  clock and the worker's queue capacity until the platform kills it.
+- **LLM06: Excessive Agency** — without a cancellation path the agent cannot
+  bound the blast radius of an outbound call it issued autonomously.
+
+---
+
+## What this policy does not cover
+
+- Non-`fetch` HTTP clients in TypeScript (`undici`, `axios`, `got`,
+  `ky`) — add per-client rules as the parser lands.
+- Whether the AbortSignal's deadline is actually short enough — the rule
+  only checks presence.
+- WebSocket/EventSource long-lived connections, which have a different
+  lifecycle model.
