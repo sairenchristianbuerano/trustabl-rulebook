@@ -1,7 +1,8 @@
 # trustabl-rulebook
 
-Index and rationale docs for the [trustabl](https://github.com/trustabl/trustabl)
-static analyzer's policy ruleset. Canonical YAML rules live in
+Index and rationale docs for the ruleset behind
+[trustabl](https://github.com/trustabl/trustabl), which scans and fixes AI
+agents for production reliability. Canonical YAML rules live in
 [trustabl/trustabl-rules](https://github.com/trustabl/trustabl-rules) — this
 repo links into them and explains the threat model behind each rule.
 
